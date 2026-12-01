@@ -23,8 +23,9 @@ but with proper text rendering and a three-wise-monkeys state machine.
   settings in `config.ini`
 - asynchronous fingerprint unlocking through a dedicated fprintd PAM service
 - failed attempt counter
-- multi-monitor aware: the text stack is centered on every connected
-  monitor (XRandR), and every X screen gets its own lock window
+- multi-monitor aware: the text stack is centered on each extended monitor
+  and in the shared area of mirrored outputs (XRandR). Every X screen gets
+  its own lock window.
 - wrong-password feedback via color, emoji and counter; optional
   `fail_on_clear` like slock
 - optional DPMS timeout to turn the monitor off while locked
@@ -175,6 +176,11 @@ are replaced with the current time and updated every second.
 
 The `-A` flag overrides `[appearance]` `typing_background_feedback`, which
 defaults to `false`. Set it to `true` to alternate the background on each keypress.
+
+Set `background_glow = true` under `[appearance]` for a soft glow behind the
+centered content on each monitor. Set `background_glow_color` in the same section
+to an X11 color name or a hex color such as `#d18aff`. It defaults to `#70a3f2`.
+The effect is static and uses the normal redraw schedule.
 
 ```sh
 # footer still acts as a clock; title and subtitle are static

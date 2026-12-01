@@ -155,17 +155,18 @@ get_integer(struct key_files files, const char *group, const char *name)
 }
 
 static int
-get_color(struct key_files files, Display *display, const char *name, double *rgb)
+get_color(struct key_files files, Display *display, const char *group,
+          const char *name, double *rgb)
 {
 	XColor color;
 	Colormap map = DefaultColormap(display, DefaultScreen(display));
-	char *value = get_string(files, "colors", name);
+	char *value = get_string(files, group, name);
 	int valid = value && XParseColor(display, map, value, &color);
 
 	g_free(value);
 	if (!valid) {
-		invalid_value("colors", name, NULL);
-		value = g_key_file_get_string(files.defaults, "colors", name, NULL);
+		invalid_value(group, name, NULL);
+		value = g_key_file_get_string(files.defaults, group, name, NULL);
 		valid = value && XParseColor(display, map, value, &color);
 		g_free(value);
 	}
@@ -193,10 +194,12 @@ settings_load(struct settings *settings, int fd, Display *display)
 		goto done;
 	for (i = 0; i < NUMCOLS; i++) {
 		settings->emoji[i] = get_string(files, "emoji", state_names[i]);
-		valid &= get_color(files, display, state_names[i], settings->background[i]);
+		valid &= get_color(files, display, "colors", state_names[i], settings->background[i]);
 	}
-	valid &= get_color(files, display, "foreground", settings->foreground);
-	valid &= get_color(files, display, "dim_foreground", settings->dim_foreground);
+	valid &= get_color(files, display, "colors", "foreground", settings->foreground);
+	valid &= get_color(files, display, "colors", "dim_foreground", settings->dim_foreground);
+	valid &= get_color(files, display, "appearance", "background_glow_color",
+	                   settings->background_glow_color);
 
 	settings->title = get_string(files, "text", "title");
 	settings->subtitle = get_string(files, "text", "subtitle");
@@ -210,6 +213,7 @@ settings_load(struct settings *settings, int fd, Display *display)
 	settings->subtitle_font = get_string(files, "fonts", "subtitle");
 	settings->footer_font = get_string(files, "fonts", "footer");
 	settings->show_emoji = get_bool(files, "appearance", "show_emoji");
+	settings->background_glow = get_bool(files, "appearance", "background_glow");
 	settings->typing_background_feedback = get_bool(files, "appearance", "typing_background_feedback");
 	settings->text_gap = get_integer(files, "appearance", "text_gap");
 	settings->bottom_margin = get_integer(files, "appearance", "bottom_margin");

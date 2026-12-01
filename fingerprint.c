@@ -23,6 +23,7 @@
 
 /* Advisory UI signals never participate in the PAM success channel. */
 static GDBusConnection *monitor_bus;
+static GCancellable *monitor_cancel;
 static guint monitor_subscription;
 static gint64 failed_until, reading_until;
 static gboolean finger_present;
@@ -67,26 +68,33 @@ sensor_changed(GDBusConnection *bus, const gchar *sender, const gchar *path,
 	}
 }
 
-static void
-monitor_start(void)
-{
 #ifndef FP_NO_MONITOR
-	GVariant *reply, *properties;
-	const gchar *path;
-	GError *error = NULL;
-	monitor_bus = g_bus_get_sync(G_BUS_TYPE_SYSTEM, NULL, &error);
-	if (!monitor_bus) {
-		g_warning("lok: fingerprint feedback unavailable: %s", error->message);
-		g_clear_error(&error);
-		return;
+static void
+monitor_properties_ready(GObject *source, GAsyncResult *result, gpointer data)
+{
+	g_autoptr(GCancellable) cancel = data;
+	g_autoptr(GVariant) properties =
+		g_dbus_connection_call_finish(G_DBUS_CONNECTION(source), result, NULL);
+	if (properties && !g_cancellable_is_cancelled(cancel)) {
+		g_autoptr(GVariant) changed = NULL;
+		g_variant_get(properties, "(@a{sv})", &changed);
+		sensor_properties(changed);
 	}
-	reply = g_dbus_connection_call_sync(monitor_bus, "net.reactivated.Fprint",
-	        "/net/reactivated/Fprint/Manager", "net.reactivated.Fprint.Manager",
-	        "GetDefaultDevice", NULL, G_VARIANT_TYPE("(o)"),
-	        G_DBUS_CALL_FLAGS_NONE, 1000, NULL, &error);
+}
+
+static void
+monitor_device_ready(GObject *source, GAsyncResult *result, gpointer data)
+{
+	g_autoptr(GCancellable) cancel = data;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(GVariant) reply =
+		g_dbus_connection_call_finish(G_DBUS_CONNECTION(source), result, &error);
+	const gchar *path;
+
+	if (g_cancellable_is_cancelled(cancel))
+		return;
 	if (!reply) {
 		g_warning("lok: fingerprint feedback unavailable: %s", error->message);
-		g_clear_error(&error);
 		g_clear_object(&monitor_bus);
 		return;
 	}
@@ -95,18 +103,42 @@ monitor_start(void)
 	        "net.reactivated.Fprint", NULL, NULL, path, NULL,
 	        G_DBUS_SIGNAL_FLAGS_NONE, sensor_changed, NULL, NULL);
 	/* Subscribe first, then take a snapshot to cover already-present fingers. */
-	properties = g_dbus_connection_call_sync(monitor_bus, "net.reactivated.Fprint",
+	g_dbus_connection_call(monitor_bus, "net.reactivated.Fprint",
 	        path, "org.freedesktop.DBus.Properties", "GetAll",
 	        g_variant_new("(s)", "net.reactivated.Fprint.Device"),
-	        G_VARIANT_TYPE("(a{sv})"), G_DBUS_CALL_FLAGS_NONE, 1000, NULL, NULL);
-	if (properties) {
-		GVariant *changed;
-		g_variant_get(properties, "(@a{sv})", &changed);
-		sensor_properties(changed);
-		g_variant_unref(changed);
-		g_variant_unref(properties);
+	        G_VARIANT_TYPE("(a{sv})"), G_DBUS_CALL_FLAGS_NONE, 1000, cancel,
+	        monitor_properties_ready, g_object_ref(cancel));
+}
+
+static void
+monitor_bus_ready(GObject *source, GAsyncResult *result, gpointer data)
+{
+	g_autoptr(GCancellable) cancel = data;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(GDBusConnection) bus = g_bus_get_finish(result, &error);
+
+	if (g_cancellable_is_cancelled(cancel))
+		return;
+	if (!bus) {
+		g_warning("lok: fingerprint feedback unavailable: %s", error->message);
+		return;
 	}
-	g_variant_unref(reply);
+	monitor_bus = g_steal_pointer(&bus);
+	g_dbus_connection_call(monitor_bus, "net.reactivated.Fprint",
+	        "/net/reactivated/Fprint/Manager", "net.reactivated.Fprint.Manager",
+	        "GetDefaultDevice", NULL, G_VARIANT_TYPE("(o)"),
+	        G_DBUS_CALL_FLAGS_NONE, 1000, cancel, monitor_device_ready,
+	        g_object_ref(cancel));
+}
+#endif
+
+static void
+monitor_start(void)
+{
+#ifndef FP_NO_MONITOR
+	monitor_cancel = g_cancellable_new();
+	g_bus_get(G_BUS_TYPE_SYSTEM, monitor_cancel, monitor_bus_ready,
+	          g_object_ref(monitor_cancel));
 #endif
 }
 
@@ -239,10 +271,10 @@ void
 fingerprint_start(struct fingerprint *fp, int show_feedback)
 {
 	char command = 'S';
-	if (show_feedback && fp->fd >= 0)
-		monitor_start();
 	if (fp->fd >= 0 && send(fp->fd, &command, 1, MSG_NOSIGNAL) != 1)
 		fingerprint_stop(fp);
+	if (show_feedback && fp->fd >= 0)
+		monitor_start();
 }
 
 int
@@ -276,6 +308,10 @@ void
 fingerprint_stop(struct fingerprint *fp)
 {
 	int status;
+	if (monitor_cancel) {
+		g_cancellable_cancel(monitor_cancel);
+		g_clear_object(&monitor_cancel);
+	}
 	if (monitor_bus) {
 		if (monitor_subscription)
 			g_dbus_connection_signal_unsubscribe(monitor_bus, monitor_subscription);

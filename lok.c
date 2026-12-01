@@ -7,9 +7,11 @@
 #include <errno.h>
 #include <grp.h>
 #include <locale.h>
+#include <poll.h>
 #include <pwd.h>
 #include <shadow.h>
 #include <stdarg.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -17,8 +19,10 @@
 #include <unistd.h>
 #include <crypt.h>
 #include <sys/mman.h>
-#include <sys/select.h>
 #include <sys/types.h>
+#ifdef __linux__
+#include <sys/timerfd.h>
+#endif
 
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
@@ -45,12 +49,16 @@ struct lock {
 	GC gc;			/* gc for XCopyArea (graphics_exposures=0) */
 	int w, h;
 	cairo_surface_t *bufsurf;
+	XRRMonitorInfo *monitors;
+	int nmonitors, monitors_dirty, dirty;
 };
 
 struct xrandr {
 	int active;
 	int evbase;
 	int errbase;
+	int monitor_support;
+	int event_mask;
 };
 
 static struct settings settings;
@@ -214,10 +222,27 @@ drawfingerprint(cairo_t *cr, double x, double y)
 	cairo_restore(cr);
 }
 
-/* draw the emoji/title/subtitle stack centered in the given rectangle,
- * plus the footer at its bottom edge.
- * Text fields with live datetime expansion enabled and containing '%' are
- * expanded with strftime(3) every second. */
+static void
+drawglow(cairo_t *cr, int mx, int my, int mw, int mh)
+{
+	double x = mx + mw / 2.0, y = my + mh / 2.0;
+	double radius = 0.43 * (mw < mh ? mw : mh);
+	const double *color = settings.background_glow_color;
+	cairo_pattern_t *glow;
+
+	if (radius > 520)
+		radius = 520;
+	glow = cairo_pattern_create_radial(x, y, 0, x, y, radius);
+	cairo_pattern_add_color_stop_rgba(glow, 0, color[0], color[1], color[2], 0.34);
+	cairo_pattern_add_color_stop_rgba(glow, 0.45, color[0], color[1], color[2], 0.15);
+	cairo_pattern_add_color_stop_rgba(glow, 1, color[0], color[1], color[2], 0);
+	cairo_set_source(cr, glow);
+	cairo_rectangle(cr, x - radius, y - radius, 2 * radius, 2 * radius);
+	cairo_fill(cr);
+	cairo_pattern_destroy(glow);
+}
+
+/* Draw the centered content and the footer for one monitor. */
 static void
 drawmon(cairo_t *cr, int mx, int my, int mw, int mh, int state)
 {
@@ -227,6 +252,9 @@ drawmon(cairo_t *cr, int mx, int my, int mw, int mh, int state)
 	char titlebuf[256], subbuf[256], footbuf[256];
 	char *attempts = NULL;
 	int w[3], h[3], fw, fh, n = 0, i, total = 0, y;
+
+	if (settings.background_glow)
+		drawglow(cr, mx, my, mw, mh);
 
 	/* title — expand strftime codes when enabled */
 	title = settings.title;
@@ -302,11 +330,43 @@ drawmon(cairo_t *cr, int mx, int my, int mw, int mh, int state)
 }
 
 static void
+refreshmonitors(Display *dpy, struct lock *lock)
+{
+	if (!rr.monitor_support)
+		return;
+	if (lock->monitors)
+		XRRFreeMonitors(lock->monitors);
+	lock->nmonitors = 0;
+	lock->monitors = XRRGetMonitors(dpy, lock->root, True, &lock->nmonitors);
+	if (!lock->monitors)
+		return;
+
+	/* Cloned outputs share the same pixels even when their modes differ.
+	 * Center one prompt in the area that all screens in the clone can see. */
+	int count = 0;
+	for (int i = 0; i < lock->nmonitors; i++) {
+		XRRMonitorInfo *mon = &lock->monitors[i];
+		int j = 0;
+		while (j < count && (lock->monitors[j].x != mon->x || lock->monitors[j].y != mon->y))
+			j++;
+		if (j == count) {
+			lock->monitors[count++] = *mon;
+			continue;
+		}
+		XRRMonitorInfo *clone = &lock->monitors[j];
+		if (mon->width < clone->width)
+			clone->width = mon->width;
+		if (mon->height < clone->height)
+			clone->height = mon->height;
+	}
+	lock->nmonitors = count;
+}
+
+static void
 drawlock(Display *dpy, struct lock *lock, int state)
 {
 	cairo_t *cr;
-	XRRMonitorInfo *mons = NULL;
-	int nmon = 0, i, bgstate = state;
+	int i, bgstate = state;
 
 	if (!settings.typing_background_feedback &&
 	    (state == INPUT || state == INPUT_ALT))
@@ -320,18 +380,15 @@ drawlock(Display *dpy, struct lock *lock, int state)
 	                     settings.background[bgstate][2]);
 	cairo_paint(cr);
 
-	/* draw once per physical monitor so nothing spans a bezel */
-	if (rr.active)
-		mons = XRRGetMonitors(dpy, lock->root, True, &nmon);
-	if (mons && nmon > 0) {
-		for (i = 0; i < nmon; i++)
-			drawmon(cr, mons[i].x, mons[i].y,
-			        mons[i].width, mons[i].height, state);
+	/* Draw once per distinct monitor area. */
+	if (lock->monitors && lock->nmonitors > 0) {
+		for (i = 0; i < lock->nmonitors; i++) {
+			XRRMonitorInfo *mon = &lock->monitors[i];
+			drawmon(cr, mon->x, mon->y, mon->width, mon->height, state);
+		}
 	} else {
 		drawmon(cr, 0, 0, lock->w, lock->h, state);
 	}
-	if (mons)
-		XRRFreeMonitors(mons);
 
 	cairo_destroy(cr);
 	cairo_surface_flush(lock->bufsurf);
@@ -343,32 +400,56 @@ drawlock(Display *dpy, struct lock *lock, int state)
 }
 
 static void
-drawall(Display *dpy, struct lock **locks, int nscreens, int state)
+resizelock(Display *dpy, struct lock *lock, int w, int h)
 {
-	int s;
+	if (w == lock->w && h == lock->h)
+		return;
+	lock->w = w;
+	lock->h = h;
+	XResizeWindow(dpy, lock->win, w, h);
+	cairo_surface_destroy(lock->bufsurf);
+	XFreePixmap(dpy, lock->buf);
+	lock->buf = XCreatePixmap(dpy, lock->win, w, h, DefaultDepth(dpy, lock->screen));
+	lock->bufsurf = cairo_xlib_surface_create(dpy, lock->buf,
+	                DefaultVisual(dpy, lock->screen), w, h);
+}
 
-	for (s = 0; s < nscreens; s++)
-		drawlock(dpy, locks[s], state);
+static int
+clocktimer(void)
+{
+#ifdef __linux__
+	const struct itimerspec tick = { .it_interval = { 1, 0 }, .it_value = { 1, 0 } };
+	/* An elapsed tick is ready as soon as the kernel resumes the process. */
+	int fd = timerfd_create(CLOCK_BOOTTIME, TFD_CLOEXEC | TFD_NONBLOCK);
+	if (fd >= 0) {
+		if (timerfd_settime(fd, 0, &tick, NULL) == 0)
+			return fd;
+		close(fd);
+	}
+#endif
+	return -1;
 }
 
 static void
 readpw(Display *dpy, struct lock **locks, int nscreens, const char *hash)
 {
-	XRRScreenChangeNotifyEvent *rre;
+	enum { X_EVENTS, FP_EVENTS, CLOCK_EVENTS };
+	struct pollfd fds[] = {
+		[X_EVENTS] = { ConnectionNumber(dpy), POLLIN, 0 },
+		[FP_EVENTS] = { -1, POLLIN, 0 },
+		[CLOCK_EVENTS] = { -1, POLLIN, 0 },
+	};
 	XEvent ev;
 	KeySym ksym;
 	static char passwd[256];
 	char buf[32];
 	const char *inputhash;
 	unsigned int len = 0;
-	int num, s, alt = 0, failure = 0, dirty = 0, running = 1;
-	int oldc, color;
-	int xfd = ConnectionNumber(dpy), maxfd;
+	int num, s, alt = 0, failure = 0, running = 1;
+	int oldc = caps ? CAPS : INIT, color;
 	int need_timer, has_title_dt, has_sub_dt, has_footer_dt;
 	int fingerprint_feedback = settings.fingerprint_enabled && settings.show_fingerprint_icon;
-	char last_title[256], last_sub[256], last_footer[256];
-	fd_set fds;
-	struct timeval tv;
+	char last_title[256] = "", last_sub[256] = "", last_footer[256] = "";
 
 	/* check which text fields have live strftime codes enabled */
 	has_title_dt  = settings.title_datetime  && settings.title  &&
@@ -378,21 +459,14 @@ readpw(Display *dpy, struct lock **locks, int nscreens, const char *hash)
 	has_footer_dt = settings.footer_datetime   && settings.footer &&
 	                settings.footer[0] && strchr(settings.footer, '%');
 	need_timer = has_title_dt || has_sub_dt || has_footer_dt;
-
-	/* snapshot initial formatted values */
-	if (has_title_dt)
-		fmtdatetime(last_title, sizeof(last_title), settings.title);
-	if (has_sub_dt)
-		fmtdatetime(last_sub, sizeof(last_sub), settings.subtitle);
-	if (has_footer_dt)
-		fmtdatetime(last_footer, sizeof(last_footer), settings.footer);
-
-	caps = getcaps(dpy);
-	oldc = caps ? CAPS : INIT;
-	drawall(dpy, locks, nscreens, oldc);
+	if (need_timer)
+		fds[CLOCK_EVENTS].fd = clocktimer();
 
 	while (running) {
-		while (running && XPending(dpy)) {
+		int redraw = 0, timeout = -1, events;
+
+		/* Draw once per batch and give timers and fingerprint results a turn. */
+		for (events = 0; running && events < 64 && XPending(dpy); events++) {
 			XNextEvent(dpy, &ev);
 			if (ev.type == KeyPress) {
 				explicit_bzero(&buf, sizeof(buf));
@@ -424,7 +498,7 @@ readpw(Display *dpy, struct lock **locks, int nscreens, const char *hash)
 						XBell(dpy, 100);
 						failure = 1;
 						failcount++;
-						dirty = 1;
+						redraw = 1;
 					}
 					explicit_bzero(&passwd, sizeof(passwd));
 					len = 0;
@@ -443,7 +517,6 @@ readpw(Display *dpy, struct lock **locks, int nscreens, const char *hash)
 						memcpy(passwd + len, buf, num);
 						len += num;
 						alt = !alt;
-						dirty = 1;
 					}
 					break;
 				}
@@ -452,50 +525,43 @@ readpw(Display *dpy, struct lock **locks, int nscreens, const char *hash)
 				             : len ? (alt ? INPUT_ALT : INPUT)
 				                   : (failure || settings.fail_on_clear) ? FAILED
 				                                               : INIT;
-				if (running && (oldc != color || dirty)) {
-					drawall(dpy, locks, nscreens, color);
+				if (oldc != color) {
+					redraw = 1;
 					oldc = color;
 				}
-				dirty = 0;
 			} else if (rr.active &&
 			           ev.type == rr.evbase + RRScreenChangeNotify) {
-				rre = (XRRScreenChangeNotifyEvent *)&ev;
+				XRRScreenChangeNotifyEvent *rre = (XRRScreenChangeNotifyEvent *)&ev;
+				int rotated = rre->rotation & (RR_Rotate_90 | RR_Rotate_270);
 				XRRUpdateConfiguration(&ev);
 				for (s = 0; s < nscreens; s++) {
 					if (locks[s]->win != rre->window)
 						continue;
-					if (rre->rotation == RR_Rotate_90 ||
-					    rre->rotation == RR_Rotate_270) {
-						locks[s]->w = rre->height;
-						locks[s]->h = rre->width;
-					} else {
-						locks[s]->w = rre->width;
-						locks[s]->h = rre->height;
-					}
-					XResizeWindow(dpy, locks[s]->win,
-					              locks[s]->w, locks[s]->h);
-					/* recreate off-screen buffer at new size */
-					cairo_surface_destroy(locks[s]->bufsurf);
-					XFreePixmap(dpy, locks[s]->buf);
-					locks[s]->buf = XCreatePixmap(dpy, locks[s]->win,
-					                              locks[s]->w,
-					                              locks[s]->h,
-					                              DefaultDepth(dpy,
-					                              locks[s]->screen));
-					locks[s]->bufsurf = cairo_xlib_surface_create(dpy,
-					                        locks[s]->buf,
-					                        DefaultVisual(dpy,
-					                        locks[s]->screen),
-					                        locks[s]->w,
-					                        locks[s]->h);
-					drawlock(dpy, locks[s], oldc);
+					resizelock(dpy, locks[s], rotated ? rre->height : rre->width,
+					           rotated ? rre->width : rre->height);
+					locks[s]->monitors_dirty = 1;
+					break;
+				}
+			} else if (rr.active && ev.type == rr.evbase + RRNotify) {
+				XRRNotifyEvent *notify = (XRRNotifyEvent *)&ev;
+				for (s = 0; s < nscreens; s++)
+					if (locks[s]->win == notify->window)
+						locks[s]->monitors_dirty = 1;
+			} else if (ev.type == ConfigureNotify && !ev.xconfigure.send_event &&
+			           ev.xconfigure.event == ev.xconfigure.window) {
+				/* RandR monitor definitions can change via a core root notification. */
+				for (s = 0; s < nscreens; s++) {
+					if (locks[s]->root != ev.xconfigure.window)
+						continue;
+					resizelock(dpy, locks[s], ev.xconfigure.width, ev.xconfigure.height);
+					locks[s]->monitors_dirty = 1;
 					break;
 				}
 			} else if (ev.type == Expose) {
 				if (ev.xexpose.count == 0)
 					for (s = 0; s < nscreens; s++)
 						if (locks[s]->win == ev.xexpose.window)
-							drawlock(dpy, locks[s], oldc);
+							locks[s]->dirty = 1;
 			} else {
 				for (s = 0; s < nscreens; s++)
 					XRaiseWindow(dpy, locks[s]->win);
@@ -509,31 +575,16 @@ readpw(Display *dpy, struct lock **locks, int nscreens, const char *hash)
 			int previous_fd = fingerprint.fd;
 			if (fingerprint_result(&fingerprint))
 				break;
-			if (previous != fingerprint.state || previous_fd != fingerprint.fd)
-				drawall(dpy, locks, nscreens, oldc);
+			if (fingerprint_feedback &&
+			    (previous != fingerprint.state || previous_fd != fingerprint.fd))
+				redraw = 1;
 		}
-		FD_ZERO(&fds);
-		FD_SET(xfd, &fds);
-		maxfd = xfd;
-		if (fingerprint.fd >= 0) {
-			FD_SET(fingerprint.fd, &fds);
-			if (fingerprint.fd > maxfd)
-				maxfd = fingerprint.fd;
-		}
-		tv.tv_sec = 1;
-		tv.tv_usec = 0;
-		if (fingerprint_feedback) {
-			tv.tv_sec = 0;
-			tv.tv_usec = 50000;
-		}
-		if (select(maxfd + 1, &fds, NULL, NULL,
-		           (need_timer || fingerprint_feedback) ? &tv : NULL) < 0) {
-			if (errno != EINTR)
-				die("lok: select: %s\n", strerror(errno));
-		}
-		if (need_timer) {
+		if (need_timer && (fds[CLOCK_EVENTS].fd < 0 || (fds[CLOCK_EVENTS].revents & POLLIN))) {
+			uint64_t ticks;
 			char now[256];
-			int redraw = 0;
+
+			if (fds[CLOCK_EVENTS].fd >= 0)
+				(void)read(fds[CLOCK_EVENTS].fd, &ticks, sizeof(ticks));
 
 			if (has_title_dt) {
 				fmtdatetime(now, sizeof(now), settings.title);
@@ -556,11 +607,33 @@ readpw(Display *dpy, struct lock **locks, int nscreens, const char *hash)
 					redraw = 1;
 				}
 			}
-
-			if (redraw)
-				drawall(dpy, locks, nscreens, oldc);
 		}
+		for (s = 0; s < nscreens; s++) {
+			struct lock *lock = locks[s];
+			if (lock->monitors_dirty) {
+				refreshmonitors(dpy, lock);
+				lock->monitors_dirty = 0;
+				lock->dirty = 1;
+			}
+			if (redraw || lock->dirty) {
+				drawlock(dpy, lock, oldc);
+				lock->dirty = 0;
+			}
+		}
+
+		/* Xlib may have buffered events while waiting for a server reply. */
+		if (XEventsQueued(dpy, QueuedAlready))
+			timeout = 0;
+		else if (fingerprint_feedback && fingerprint.fd >= 0)
+			timeout = 50;
+		else if (need_timer && fds[CLOCK_EVENTS].fd < 0)
+			timeout = 1000;
+		fds[FP_EVENTS].fd = fingerprint.fd;
+		if (poll(fds, sizeof(fds) / sizeof(fds[0]), timeout) < 0 && errno != EINTR)
+			die("lok: poll: %s\n", strerror(errno));
 	}
+	if (fds[CLOCK_EVENTS].fd >= 0)
+		close(fds[CLOCK_EVENTS].fd);
 	explicit_bzero(&passwd, sizeof(passwd));
 }
 
@@ -578,7 +651,7 @@ lockscreen(Display *dpy, int screen)
 	XSetWindowAttributes wa;
 	Cursor invisible;
 
-	if (dpy == NULL || screen < 0 || !(lock = malloc(sizeof(struct lock))))
+	if (dpy == NULL || screen < 0 || !(lock = calloc(1, sizeof(struct lock))))
 		return NULL;
 
 	lock->screen = screen;
@@ -635,10 +708,10 @@ lockscreen(Display *dpy, int screen)
 		if (ptgrab == GrabSuccess && kbgrab == GrabSuccess) {
 			XMapRaised(dpy, lock->win);
 			if (rr.active)
-				XRRSelectInput(dpy, lock->win,
-				               RRScreenChangeNotifyMask);
+				XRRSelectInput(dpy, lock->win, rr.event_mask);
+			refreshmonitors(dpy, lock);
 
-			XSelectInput(dpy, lock->root, SubstructureNotifyMask);
+			XSelectInput(dpy, lock->root, SubstructureNotifyMask | StructureNotifyMask);
 			return lock;
 		}
 
@@ -672,6 +745,8 @@ unlockscreen(Display *dpy, struct lock *lock)
 	if (dpy == NULL || lock == NULL)
 		return;
 
+	if (lock->monitors)
+		XRRFreeMonitors(lock->monitors);
 	cairo_surface_destroy(lock->bufsurf);
 	XFreePixmap(dpy, lock->buf);
 	XFreeGC(dpy, lock->gc);
@@ -709,6 +784,7 @@ main(int argc, char **argv)
 	char *authuser, *home;
 	Display *dpy;
 	int s, nlocks, nscreens, config_fd;
+	int rr_major, rr_minor;
 	int title_datetime = -1, subtitle_datetime = -1, footer_datetime = -1;
 	int typing_feedback = -1;
 	CARD16 dpmsstandby, dpmssuspend, dpmsoff, dpmslevel;
@@ -768,8 +844,6 @@ main(int argc, char **argv)
 	fingerprint_prepare(&fingerprint, authuser);
 	free(authuser);
 	atexit(stopfingerprint);
-	if (fingerprint.fd >= FD_SETSIZE)
-		fingerprint_stop(&fingerprint);
 
 	config_fd = settings_open(home);
 	free(home);
@@ -792,6 +866,14 @@ main(int argc, char **argv)
 
 	/* check for Xrandr support */
 	rr.active = XRRQueryExtension(dpy, &rr.evbase, &rr.errbase);
+	rr.event_mask = RRScreenChangeNotifyMask;
+	if (rr.active && XRRQueryVersion(dpy, &rr_major, &rr_minor)) {
+		if (rr_major > 1 || (rr_major == 1 && rr_minor >= 2))
+			rr.event_mask |= RRCrtcChangeNotifyMask | RROutputChangeNotifyMask;
+		rr.monitor_support = rr_major > 1 || (rr_major == 1 && rr_minor >= 5);
+		if (rr.monitor_support)
+			rr.event_mask |= RRResourceChangeNotifyMask;
+	}
 
 	if (!settings_load(&settings, config_fd, dpy))
 		die("lok: invalid embedded config.ini\n");
@@ -824,8 +906,6 @@ main(int argc, char **argv)
 		else
 			break;
 	}
-	XSync(dpy, 0);
-
 	/* did we manage to lock everything? */
 	if (nlocks != nscreens)
 		return 1;
@@ -840,6 +920,12 @@ main(int argc, char **argv)
 		                settings.monitor_timeout);
 		dpmssaved = 1;
 	}
+
+	/* Put up a complete frame before the post-lock command can suspend us. */
+	caps = getcaps(dpy);
+	for (s = 0; s < nscreens; s++)
+		drawlock(dpy, locks[s], caps ? CAPS : INIT);
+	XSync(dpy, 0);
 
 	/* run post-lock command */
 	if (argc > 0) {
