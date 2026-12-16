@@ -30,7 +30,12 @@ jobs:
           ARCH: ${{ matrix.arch }}
         run: |
           [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          docker build -t lok-static-build - < .github/static.Dockerfile
+          debian_image=mirror.gcr.io/library/debian:bookworm-slim
+          if ! docker pull "$debian_image"; then
+            debian_image=debian:bookworm-slim
+            docker pull "$debian_image"
+          fi
+          docker build --build-arg "DEBIAN_IMAGE=$debian_image" -t lok-static-build - < .github/static.Dockerfile
           docker run --rm -v "$PWD:/src" -u "$(id -u):$(id -g)" -e ARCH -e GITHUB_REF_NAME \
             lok-static-build sh -eu -c '
               version=${GITHUB_REF_NAME#v}

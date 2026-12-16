@@ -1,4 +1,5 @@
-FROM debian:bookworm-slim
+ARG DEBIAN_IMAGE=debian:bookworm-slim
+FROM ${DEBIAN_IMAGE}
 
 # Debian supplies most static archives. Build the missing archives from its
 # signed source repositories so that their headers and dependencies match.
