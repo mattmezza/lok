@@ -26,6 +26,8 @@ but with proper text rendering and a three-wise-monkeys state machine.
 - multi-monitor aware: the text stack is centered on each extended monitor
   and in the shared area of mirrored outputs (XRandR). Every X screen gets
   its own lock window.
+- scales the lock screen to the X11 session's `Xft.dpi` setting, including
+  changes made while the screen is locked
 - wrong-password feedback via color, emoji and counter; optional
   `fail_on_clear` like slock
 - optional DPMS timeout to turn the monitor off while locked
@@ -160,6 +162,11 @@ settings. The locker drops privileges to `nobody` and its primary group.
 The `[text]` setting `fingerprint_subtitle` applies when fingerprint unlocking
 is enabled. Otherwise lok uses `subtitle`. The `-s` flag overrides either one.
 
+lok scales the text, emoji, fingerprint indicator, glow and spacing together
+using the session's `Xft.dpi` X resource. The default is 96 DPI when the resource
+is missing or invalid. For example, `Xft.dpi: 144` gives 150% scaling on every
+monitor in the session.
+
 The texts can also be overridden at runtime:
 
 ```
@@ -202,6 +209,7 @@ xss-lock -- lok &        # lock automatically on suspend/idle
 caps lock → correct password → unlock) under Xvfb, using an `LD_PRELOAD`
 shim to inject a known password hash and a deliberately blocked PAM worker,
 so no root is needed and password responsiveness/worker cancellation are tested.
+The test also checks that changing `Xft.dpi` resizes the live lock screen.
 Fork/socket tests also cover fingerprint success, failure, refused prompts,
 missing/unsafe PAM policy, timeouts, retries, cleanup and abrupt locker exit. Requires
 `xorg-server-xvfb`, `xdotool` and `openssl`.

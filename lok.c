@@ -24,6 +24,7 @@
 #include <sys/timerfd.h>
 #endif
 
+#include <X11/Xatom.h>
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
 #include <X11/XKBlib.h>
@@ -63,6 +64,7 @@ struct xrandr {
 
 static struct settings settings;
 static struct xrandr rr;
+static double ui_scale;
 static int failcount = 0;
 static int caps = 0;
 static struct fingerprint fingerprint = { .fd = -1, .pid = -1 };
@@ -155,6 +157,39 @@ getcaps(Display *dpy)
 	return 0;
 }
 
+static double
+sessionscale(Display *dpy)
+{
+	Atom type;
+	int format;
+	unsigned long count, remaining;
+	unsigned char *data = NULL;
+	char *line, *next, *value, *end;
+	double dpi = 96.0;
+
+	/* Read the live resource property, which Xlib otherwise caches at startup. */
+	if (XGetWindowProperty(dpy, RootWindow(dpy, 0), XA_RESOURCE_MANAGER, 0,
+	                       256 * 1024, False, XA_STRING, &type, &format,
+	                       &count, &remaining, &data) == Success &&
+	    type == XA_STRING && format == 8 && count && !remaining) {
+		for (line = strtok_r((char *)data, "\n", &next); line;
+		     line = strtok_r(NULL, "\n", &next)) {
+			value = strchr(line, ':');
+			if (!value)
+				continue;
+			*value++ = '\0';
+			if (strcmp(g_strstrip(line), "Xft.dpi") != 0)
+				continue;
+			dpi = g_ascii_strtod(g_strstrip(value), &end);
+			if (*end)
+				dpi = 96.0;
+		}
+	}
+	XFree(data);
+	/* Keep accidental extreme values from making the prompt unusable. */
+	return dpi >= 24 && dpi <= 1536 ? dpi / 96.0 : 1.0;
+}
+
 static PangoLayout *
 mklayout(cairo_t *cr, const char *font, const char *text)
 {
@@ -223,10 +258,10 @@ drawfingerprint(cairo_t *cr, double x, double y)
 }
 
 static void
-drawglow(cairo_t *cr, int mx, int my, int mw, int mh)
+drawglow(cairo_t *cr, double width, double height)
 {
-	double x = mx + mw / 2.0, y = my + mh / 2.0;
-	double radius = 0.43 * (mw < mh ? mw : mh);
+	double x = width / 2, y = height / 2;
+	double radius = 0.43 * (width < height ? width : height);
 	const double *color = settings.background_glow_color;
 	cairo_pattern_t *glow;
 
@@ -251,10 +286,14 @@ drawmon(cairo_t *cr, int mx, int my, int mw, int mh, int state)
 	const char *sub, *title, *footer;
 	char titlebuf[256], subbuf[256], footbuf[256];
 	char *attempts = NULL;
-	int w[3], h[3], fw, fh, n = 0, i, total = 0, y;
+	int w[3], h[3], fw, fh, n = 0, i, total = 0;
+	double width = mw / ui_scale, height = mh / ui_scale, y;
 
+	cairo_save(cr);
+	cairo_translate(cr, mx, my);
+	cairo_scale(cr, ui_scale, ui_scale);
 	if (settings.background_glow)
-		drawglow(cr, mx, my, mw, mh);
+		drawglow(cr, width, height);
 
 	/* title — expand strftime codes when enabled */
 	title = settings.title;
@@ -298,17 +337,17 @@ drawmon(cairo_t *cr, int mx, int my, int mw, int mh, int state)
 		pango_layout_get_pixel_size(lay[i], &w[i], &h[i]);
 		total += h[i] + (i > 0 ? settings.text_gap : 0);
 	}
-	y = my + (mh - total) / 2;
+	y = (height - total) / 2;
 	for (i = 0; i < n; i++) {
 		cairo_set_source_rgb(cr, col[i][0], col[i][1], col[i][2]);
-		cairo_move_to(cr, mx + (mw - w[i]) / 2, y);
+		cairo_move_to(cr, (width - w[i]) / 2, y);
 		pango_cairo_show_layout(cr, lay[i]);
 		y += h[i] + settings.text_gap;
 		g_object_unref(lay[i]);
 	}
 
 	if (settings.fingerprint_enabled && settings.show_fingerprint_icon)
-		drawfingerprint(cr, mx + mw / 2.0, y + 42);
+		drawfingerprint(cr, width / 2, y + 42);
 
 	/* footer — expand strftime codes when enabled */
 	footer = settings.footer;
@@ -323,10 +362,11 @@ drawmon(cairo_t *cr, int mx, int my, int mw, int mh, int state)
 		pango_layout_get_pixel_size(flay, &fw, &fh);
 		cairo_set_source_rgb(cr, settings.dim_foreground[0], settings.dim_foreground[1],
 		                     settings.dim_foreground[2]);
-		cairo_move_to(cr, mx + (mw - fw) / 2, my + mh - fh - settings.bottom_margin);
+		cairo_move_to(cr, (width - fw) / 2, height - fh - settings.bottom_margin);
 		pango_cairo_show_layout(cr, flay);
 		g_object_unref(flay);
 	}
+	cairo_restore(cr);
 }
 
 static void
@@ -463,7 +503,7 @@ readpw(Display *dpy, struct lock **locks, int nscreens, const char *hash)
 		fds[CLOCK_EVENTS].fd = clocktimer();
 
 	while (running) {
-		int redraw = 0, timeout = -1, events;
+		int redraw = 0, resources_changed = 0, timeout = -1, events;
 
 		/* Draw once per batch and give timers and fingerprint results a turn. */
 		for (events = 0; running && events < 64 && XPending(dpy); events++) {
@@ -557,6 +597,10 @@ readpw(Display *dpy, struct lock **locks, int nscreens, const char *hash)
 					locks[s]->monitors_dirty = 1;
 					break;
 				}
+			} else if (ev.type == PropertyNotify) {
+				if (ev.xproperty.window == RootWindow(dpy, 0) &&
+				    ev.xproperty.atom == XA_RESOURCE_MANAGER)
+					resources_changed = 1;
 			} else if (ev.type == Expose) {
 				if (ev.xexpose.count == 0)
 					for (s = 0; s < nscreens; s++)
@@ -569,6 +613,14 @@ readpw(Display *dpy, struct lock **locks, int nscreens, const char *hash)
 		}
 		if (!running)
 			break;
+
+		if (resources_changed) {
+			double scale = sessionscale(dpy);
+			if (scale != ui_scale) {
+				ui_scale = scale;
+				redraw = 1;
+			}
+		}
 
 		{
 			enum fingerprint_state previous = fingerprint.state;
@@ -706,12 +758,16 @@ lockscreen(Display *dpy, int screen)
 
 		/* input is grabbed: we can lock the screen */
 		if (ptgrab == GrabSuccess && kbgrab == GrabSuccess) {
+			long root_events = SubstructureNotifyMask | StructureNotifyMask;
+
 			XMapRaised(dpy, lock->win);
 			if (rr.active)
 				XRRSelectInput(dpy, lock->win, rr.event_mask);
 			refreshmonitors(dpy, lock);
 
-			XSelectInput(dpy, lock->root, SubstructureNotifyMask | StructureNotifyMask);
+			if (screen == 0)
+				root_events |= PropertyChangeMask;
+			XSelectInput(dpy, lock->root, root_events);
 			return lock;
 		}
 
@@ -922,6 +978,7 @@ main(int argc, char **argv)
 	}
 
 	/* Put up a complete frame before the post-lock command can suspend us. */
+	ui_scale = sessionscale(dpy);
 	caps = getcaps(dpy);
 	for (s = 0; s < nscreens; s++)
 		drawlock(dpy, locks[s], caps ? CAPS : INIT);

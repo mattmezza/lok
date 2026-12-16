@@ -14,7 +14,7 @@ cd "$(dirname "$0")/.."
 DPY=:93
 PASS=monkey
 
-make >/dev/null
+make lok test/dpi >/dev/null
 cc -shared -fPIC -o test/shim.so test/shim.c
 
 HASH=$(openssl passwd -6 "$PASS")
@@ -58,6 +58,7 @@ sleep 2
 kill -0 "$LOK_PID" || { cat "$CONFIG_TMP/lok.log"; echo "FAIL: lok died on startup"; exit 1; }
 grep -Fq 'invalid [colors] failed in config.ini' "$CONFIG_TMP/lok.log"
 shot 1-init
+./test/dpi
 
 # typing state (alternating colors)
 xdo type --delay 50 "wr"

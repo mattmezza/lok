@@ -35,7 +35,7 @@ lok-pam: fingerprint-pam.c config.mk fingerprint.h
 
 clean:
 	rm -f settings-defaults.h settings-defaults.h.tmp
-	rm -f lok lok-static lok-pam $(OBJ) lok-$(VERSION).tar.gz test/shim.so test/fingerprint
+	rm -f lok lok-static lok-pam $(OBJ) lok-$(VERSION).tar.gz test/shim.so test/fingerprint test/dpi
 
 dist: clean
 	mkdir -p lok-$(VERSION)
@@ -63,6 +63,9 @@ test: all
 	$(CC) $(CFLAGS) -o test/fingerprint test/fingerprint.c $(shell $(PKG_CONFIG) --libs gio-2.0)
 	./test/fingerprint
 	sh test/run.sh
+
+test/dpi: test/dpi.c config.mk
+	$(CC) $(CFLAGS) -o $@ test/dpi.c $(shell $(PKG_CONFIG) --libs x11)
 
 release:
 	@set -eu; tag=$${name:-}; \

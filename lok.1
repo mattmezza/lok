@@ -118,6 +118,11 @@ The example
 from the source tree or release archive documents all settings and defaults.
 Missing or invalid settings use built-in defaults. Command-line options
 override the corresponding INI settings.
+.Pp
+The lock screen scales with the session's
+.Va Xft.dpi
+X resource, including changes while the screen is locked. The default is 96 DPI
+when the resource is missing or invalid.
 .Sh EXAMPLES
 Lock the screen and suspend:
 .Dl lok systemctl suspend
